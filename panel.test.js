@@ -60,9 +60,21 @@ test('normalizeBot validates the complete account object', () => {
       port: 25618,
       username: 'falixaaa',
       version: '1.21.11',
-      auth: 'offline'
+      auth: 'offline',
+      ServerId: '',
+      ApiKey: ''
     }
   );
+  assert.equal(normalizeBot({
+    id: 'falixaaa',
+    host: '',
+    port: '',
+    username: 'falixaaa',
+    version: '1.21.11',
+    auth: 'offline',
+    ServerId: '3564044',
+    ApiKey: 'secret-key'
+  }).host, '');
   assert.throws(
     () => normalizeBot({ id: 'bad id', host: 'https://example.com', port: 0, username: 'x', version: 'latest', auth: 'mojang' }),
     /id 只能/
@@ -208,6 +220,95 @@ test('panel API creates, edits, deletes and persists bots in a local file', asyn
     assert.deepEqual(instance.getConfigs(), []);
   } finally {
     instance.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+
+test('ServerId and ApiKey refresh host/port before connecting and stay masked', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-afk-falix-test-'));
+  const calls = [];
+  const fetchCalls = [];
+  const instance = createApp({
+    dataDir,
+    seedConfigs: [{
+      id: 'falixaaa',
+      host: '',
+      port: '',
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline',
+      ServerId: '3564044',
+      ApiKey: 'secret-key'
+    }],
+    botFactory: fakeBotFactory(calls),
+    falixFetch: async (url, options) => {
+      fetchCalls.push({ url, options });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{
+            display_address: 'eu13-free.falixserver.net',
+            ip_alias: 'eu13-free.falixserver.net',
+            ip: '162.55.100.208',
+            port: 20093,
+            is_primary: true
+          }]
+        })
+      };
+    },
+    autoStart: false,
+    reconnectDelayMs: 10,
+    socketReconnectDelayMs: 10
+  });
+  const running = await listen(instance.app);
+  try {
+    let result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.equal(result.json.bots[0].ServerId, '3564044');
+    assert.equal(result.json.bots[0].ApiKeyConfigured, true);
+    assert.equal('ApiKey' in result.json.bots[0], false);
+
+    result = await request(running.baseUrl, 'POST', '/api/bots/falixaaa/reconnect', {});
+    assert.equal(result.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(fetchCalls.length, 1);
+    assert.match(fetchCalls[0].url, /\/servers\/3564044\/ports$/);
+    assert.equal(fetchCalls[0].options.headers.Authorization, 'Bearer secret-key');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.host, 'eu13-free.falixserver.net');
+    assert.equal(calls[0].options.port, 20093);
+
+    // Blank ApiKey in an edit keeps the saved key.
+    result = await request(running.baseUrl, 'PUT', '/api/bots/falixaaa', {
+      id: 'falixaaa',
+      host: 'eu13-free.falixserver.net',
+      port: 20093,
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline',
+      ServerId: '3564044',
+      ApiKey: ''
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.json.bot.ApiKeyConfigured, true);
+
+    // Explicit null clears it.
+    result = await request(running.baseUrl, 'PUT', '/api/bots/falixaaa', {
+      id: 'falixaaa',
+      host: 'eu13-free.falixserver.net',
+      port: 20093,
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline',
+      ServerId: '',
+      ApiKey: null
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.json.bot.ApiKeyConfigured, false);
+  } finally {
+    instance.close();
+    await new Promise((resolve) => running.server.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

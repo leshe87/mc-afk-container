@@ -43,7 +43,9 @@ const DEFAULT_BOTS = [
     port: 25618,
     username: 'falixaaa',
     version: '1.21.11',
-    auth: 'offline'
+    auth: 'offline',
+    ServerId: '3564044',
+    ApiKey: ''
   },
   {
     id: 'falixbbb',
@@ -51,7 +53,9 @@ const DEFAULT_BOTS = [
     port: 21813,
     username: 'falixbbb',
     version: '1.21.11',
-    auth: 'offline'
+    auth: 'offline',
+    ServerId: '3564571',
+    ApiKey: ''
   }
 ];
 
@@ -76,8 +80,14 @@ function normalizeBot(input) {
     port: Number(input.port),
     username: String(input.username == null ? '' : input.username).trim(),
     version: String(input.version == null || input.version === '' ? '1.21.11' : input.version).trim(),
-    auth: String(input.auth == null || input.auth === '' ? 'offline' : input.auth).trim().toLowerCase()
+    auth: String(input.auth == null || input.auth === '' ? 'offline' : input.auth).trim().toLowerCase(),
+    ServerId: String(input.ServerId == null ? '' : input.ServerId).trim(),
+    ApiKey: String(input.ApiKey == null ? '' : input.ApiKey).trim()
   };
+
+  if (!config.port && config.ServerId && config.ApiKey) {
+    config.port = 25565;
+  }
 
   const errors = [];
 
@@ -86,10 +96,10 @@ function normalizeBot(input) {
   }
 
   if (
-    !config.host ||
+    (!config.host && !(config.ServerId && config.ApiKey)) ||
     config.host.length > 253 ||
     /[\s/:?#@]/.test(config.host) ||
-    !/^[A-Za-z0-9._-]+$/.test(config.host) ||
+    !/^[A-Za-z0-9._-]*$/.test(config.host) ||
     config.host.startsWith('.') ||
     config.host.endsWith('.') ||
     config.host.includes('..')
@@ -117,6 +127,14 @@ function normalizeBot(input) {
 
   if (!['offline', 'microsoft'].includes(config.auth)) {
     errors.push('auth 只能是 offline 或 microsoft');
+  }
+
+  if (config.ServerId && !/^[A-Za-z0-9_-]{1,64}$/.test(config.ServerId)) {
+    errors.push('ServerId 只能包含字母、数字、下划线和连字符');
+  }
+
+  if (config.ApiKey && (config.ApiKey.length > 512 || /\s/.test(config.ApiKey))) {
+    errors.push('ApiKey 不能包含空白字符');
   }
 
   if (errors.length) {
@@ -163,7 +181,9 @@ function seedConfigsFromEnv(env = process.env) {
         port: env.MC_PORT || 25565,
         username: env.MC_USER || 'Container_Bot',
         version: env.MC_VERSION || '1.21.11',
-        auth: env.MC_AUTH || 'offline'
+        auth: env.MC_AUTH || 'offline',
+        ServerId: env.MC_SERVER_ID || '',
+        ApiKey: env.MC_API_KEY || ''
       }
     ]);
   }
@@ -247,7 +267,15 @@ function loadConfigs(configFile, seedConfigs) {
 }
 
 function connectionKey(config) {
-  return [config.host, config.port, config.username, config.version, config.auth].join('|');
+  return [
+    config.host,
+    config.port,
+    config.username,
+    config.version,
+    config.auth,
+    config.ServerId || '',
+    config.ApiKey || ''
+  ].join('|');
 }
 
 const DASHBOARD_HTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -319,14 +347,20 @@ function authField(value){
     + '</select></div>';
 }
 function configForm(b,prefix){
-  return '<div class="form" data-form="' + esc(prefix) + '">'
+  var apiKeyPlaceholder=b.ApiKeyConfigured ? '已配置，留空不修改' : '可为空；填了会启动/重连前自动读端口';
+  var html='<div class="form" data-form="' + esc(prefix) + '">'
     + field('id 唯一标识','id',b.id,'text',false,'autocomplete="off"')
     + field('username 用户名 / 微软邮箱','username',b.username,'text',false,'autocomplete="off"')
-    + field('host 服务器地址','host',b.host,'text',true,'autocomplete="off" placeholder="example.com"')
+    + field('host 服务器地址','host',b.host,'text',true,'autocomplete="off" placeholder="example.com；填 ServerId+ApiKey 时可空"')
     + field('port 端口','port',b.port,'number',false,'min="1" max="65535" step="1"')
     + field('version 版本','version',b.version,'text',false,'list="versions" autocomplete="off"')
     + authField(b.auth)
-    + '</div>';
+    + field('ServerId 服务器 ID（可空）','ServerId',b.ServerId || '','text',false,'autocomplete="off" placeholder="例如 3564044"')
+    + field('ApiKey API 令牌（可空）','ApiKey','','password',false,'autocomplete="new-password" placeholder="' + esc(apiKeyPlaceholder) + '"');
+  if(prefix==='edit' && b.ApiKeyConfigured){
+    html += '<div class="field"><label>清除 ApiKey</label><input data-clear-apikey type="checkbox" style="width:auto;justify-self:start"></div>';
+  }
+  return html + '</div>';
 }
 function botCard(b){
   var html='<section class="card" data-card="' + esc(b.id) + '"><h2><span data-role="title">' + esc(b.username) + '</span> <span class="id">' + esc(b.id) + '</span>'
@@ -334,6 +368,8 @@ function botCard(b){
   html += '<div class="meta"><span>服务器 <b data-role="server">' + esc(b.host + ':' + b.port) + '</b></span>'
     + '<span>版本 <b data-role="version">' + esc(b.version) + '</b></span>'
     + '<span>登录 <b data-role="auth">' + esc(b.auth) + '</b></span>'
+    + '<span>ServerId <b data-role="serverId">' + esc(b.ServerId || '—') + '</b></span>'
+    + '<span>ApiKey <b data-role="apiKeyConfigured">' + (b.ApiKeyConfigured ? '已配置' : '未配置') + '</b></span>'
     + '<span>重连 <b data-role="reconnects">' + esc(b.reconnects) + ' 次</b></span>'
     + '<span>上次在线 <b data-role="lastOnline">' + fmtTime(b.lastOnline) + '</b></span></div>';
   html += '<p class="note auth" data-role="authMessage"' + (b.authMessage ? '' : ' style="display:none"') + '>' + esc(b.authMessage || '') + '</p>';
@@ -353,7 +389,7 @@ function render(j){
     + '<div style="display:flex;gap:10px;align-items:center"><span class="pill"><span class="dot ' + (online===bots.length && bots.length ? 'on' : 'off') + '"></span>' + online + ' / ' + bots.length + ' 在线</span>'
     + '<button class="ghost" data-action="refresh">刷新</button></div></header>';
   html += '<section class="card add-card"><h2>新增账号</h2><p class="sub">auth 为 microsoft 时，username 填微软账号邮箱；首次连接会在对应卡片显示设备授权提示。</p>'
-    + configForm({id:'',host:'',port:25565,username:'',version:'1.21.11',auth:'offline'},'add')
+    + configForm({id:'',host:'',port:25565,username:'',version:'1.21.11',auth:'offline',ServerId:'',ApiKeyConfigured:false},'add')
     + '<div class="actions"><button data-action="add">新增并连接</button></div></section>';
   if(bots.length){
     html += '<div class="grid">' + bots.map(botCard).join('') + '</div>';
@@ -375,6 +411,8 @@ function updateStatus(j){
     card.querySelector('[data-role="server"]').textContent=b.host + ':' + b.port;
     card.querySelector('[data-role="version"]').textContent=b.version;
     card.querySelector('[data-role="auth"]').textContent=b.auth;
+    card.querySelector('[data-role="serverId"]').textContent=b.ServerId || '—';
+    card.querySelector('[data-role="apiKeyConfigured"]').textContent=b.ApiKeyConfigured ? '已配置' : '未配置';
     card.querySelector('[data-role="reconnects"]').textContent=b.reconnects + ' 次';
     card.querySelector('[data-role="lastOnline"]').textContent=fmtTime(b.lastOnline);
     var authMessage=card.querySelector('[data-role="authMessage"]');
@@ -399,6 +437,8 @@ function collect(container){
     result[input.getAttribute('data-field')]=input.value.trim();
   });
   result.port=Number(result.port);
+  var clearApiKey=container.querySelector('[data-clear-apikey]');
+  if(clearApiKey && clearApiKey.checked) result.ApiKey=null;
   return result;
 }
 async function runButton(button,fn,success){
@@ -449,6 +489,8 @@ function createApp(options = {}) {
   const botFactory = options.botFactory || ((botOptions) => mineflayer.createBot(botOptions));
   const reconnectDelayMs = options.reconnectDelayMs || 15000;
   const socketReconnectDelayMs = options.socketReconnectDelayMs || 25000;
+  const falixFetch = options.falixFetch || globalThis.fetch;
+  const falixApiBase = options.falixApiBase || 'https://client.falixnodes.net/api/v2';
   const loaded = loadConfigs(configFile, options.seedConfigs);
   let configs = loaded.configs;
   const runtimes = new Map();
@@ -479,8 +521,10 @@ function createApp(options = {}) {
 
   function statusOf(runtime) {
     const online = Boolean(runtime.bot && runtime.bot.entity);
+    const { ApiKey, ...publicConfig } = runtime.config;
     return {
-      ...runtime.config,
+      ...publicConfig,
+      ApiKeyConfigured: Boolean(ApiKey),
       status: online ? 'online' : runtime.reconnecting ? 'reconnecting' : 'offline',
       lastOnline: runtime.lastOnline,
       lastEvent: runtime.lastEvent,
@@ -582,13 +626,84 @@ function createApp(options = {}) {
     }, 18000 + Math.floor(Math.random() * 4000));
   }
 
-  function startRuntime(runtime) {
+  async function refreshFalixAllocation(runtime, generation) {
+    const config = runtime.config;
+    if (!config.ServerId || !config.ApiKey) return;
+    if (typeof falixFetch !== 'function') {
+      throw new Error('当前 Node 环境不支持 fetch');
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await falixFetch(
+        `${falixApiBase}/servers/${encodeURIComponent(config.ServerId)}/ports`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${config.ApiKey}`,
+            Accept: 'application/json'
+          },
+          signal: controller.signal
+        }
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = payload && payload.error && payload.error.message
+          ? payload.error.message
+          : `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+
+      const ports = Array.isArray(payload.data) ? payload.data : [];
+      const primary = ports.find((item) => item && item.is_primary) || ports[0];
+      if (!primary) throw new Error('Falix API 没有返回开放端口');
+
+      const host = String(primary.display_address || primary.ip_alias || primary.ip || '').trim();
+      const port = Number(primary.port);
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('Falix API 返回的 host/port 不完整');
+      }
+
+      if (runtime.generation !== generation || runtime.stopped) return;
+      if (config.host !== host || config.port !== port) {
+        console.log(`[${config.id}] [Falix API] 主地址更新为 ${host}:${port}`);
+        config.host = host;
+        config.port = port;
+        configs = configs.map((item) => (item.id === config.id ? { ...config } : item));
+        try {
+          saveConfigs(configFile, configs);
+        } catch (err) {
+          console.warn(`[${config.id}] [配置] 自动更新的 host/port 写入本地文件失败:`, err.message);
+        }
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function startRuntime(runtime) {
     if (closed || runtime.stopped || !runtimes.has(runtime.config.id)) return;
     clearTimers(runtime);
     runtime.reconnecting = false;
     runtime.authMessage = '';
     const generation = ++runtime.generation;
+
+    try {
+      await refreshFalixAllocation(runtime, generation);
+    } catch (err) {
+      if (runtime.generation !== generation || runtime.stopped) return;
+      runtime.lastEvent = `Falix API 读取端口失败，使用现有 host/port：${err.message || err}`;
+      console.error(`[${runtime.config.id}] [Falix API] 读取端口失败:`, err.message || err);
+    }
+
+    if (closed || runtime.stopped || runtime.generation !== generation || !runtimes.has(runtime.config.id)) return;
     const config = runtime.config;
+    if (!config.host) {
+      runtime.lastEvent = 'host 为空，且 Falix API 未能自动获取服务器地址';
+      scheduleReconnect(runtime, generation, reconnectDelayMs);
+      return;
+    }
     const botOptions = {
       host: config.host,
       port: config.port,
@@ -742,7 +857,11 @@ function createApp(options = {}) {
           err.statusCode = 404;
           throw err;
         }
-        const config = normalizeBot(req.body);
+        const input = { ...(req.body || {}) };
+        if (input.ApiKey === '' && runtime.config.ApiKey) {
+          input.ApiKey = runtime.config.ApiKey;
+        }
+        const config = normalizeBot(input);
         if (config.id !== originalId && runtimes.has(config.id)) {
           throw new Error(`id 已存在：${config.id}`);
         }

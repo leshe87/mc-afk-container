@@ -24,7 +24,9 @@ Express + mineflayer 多账号 Minecraft AFK 机器人。面板可以查看状�
   port: 25618,
   username: 'falixaaa',
   version: '1.21.11',
-  auth: 'offline'
+  auth: 'offline',
+  ServerId: '3564044',
+  ApiKey: ''
 }
 ```
 
@@ -34,6 +36,8 @@ Express + mineflayer 多账号 Minecraft AFK 机器人。面板可以查看状�
 - `username`：`offline` 时填游戏名；`microsoft` 时填微软账号邮箱。
 - `version`：例如 `1.21.11`、`1.20.4`，也可以填 `auto` 自动检测。实际支持范围取决于 mineflayer / minecraft-data；若部署环境的依赖尚不原生支持 `1.21.11`，程序会自动用兼容的 `1.21.4` 协议连接，面板配置仍保留 `1.21.11`。
 - `auth`：`offline` 或 `microsoft`。微软账号首次连接时，面板卡片会显示设备授权地址和代码；授权缓存保存在本地数据目录的 `auth/` 下。
+- `ServerId`：可选的 Falix 服务器 ID，例如 qawqaw 为 `3564044`。其他服务器可以留空，或填对应服务器的 ID。
+- `ApiKey`：可选的 Falix API 令牌。`ServerId` 和 `ApiKey` 都填时，启动和每次重连前会调用 Falix API 读取主端口，自动更新 `host/port` 后再连接；此时 `host/port` 可以先留空。只填其中一个或都留空时，按手动填写的 `host/port` 连接。面板状态接口不返回完整 `ApiKey`，只返回是否已配置；编辑时留空表示保留原令牌，勾选清除才会删除。
 
 面板支持新增、修改、删除和手动重连。新增后立即连接；修改连接字段后立即断开旧连接并按新配置重连；只修改 `id` 时不会无故断开。删除后立即停止对应 bot。账号上限默认为 5，可用 `MAX_BOTS` 调整，最大 20。
 
