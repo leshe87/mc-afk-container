@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createApp, normalizeBot } = require('./index');
+const { createApp, normalizeBot, resolveBotVersion } = require('./index');
 
 function fakeBotFactory(calls) {
   return (options) => {
@@ -67,6 +67,13 @@ test('normalizeBot validates the complete account object', () => {
     () => normalizeBot({ id: 'bad id', host: 'https://example.com', port: 0, username: 'x', version: 'latest', auth: 'mojang' }),
     /id 只能/
   );
+});
+
+test('resolveBotVersion falls back for unsupported 1.21.11 dependency sets', () => {
+  assert.equal(resolveBotVersion('auto', true), false);
+  assert.equal(resolveBotVersion('1.21.11', true), '1.21.11');
+  assert.equal(resolveBotVersion('1.21.11', false), '1.21.4');
+  assert.equal(resolveBotVersion('1.20.4', false), '1.20.4');
 });
 
 test('panel API creates, edits, deletes and persists bots in a local file', async () => {

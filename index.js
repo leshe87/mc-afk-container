@@ -4,13 +4,15 @@ const express = require('express');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const mineflayer = require('mineflayer');
 
-// Compatibility shim: let older minecraft-data builds parse 1.21.11 with the
-// 1.21.4 data set. Newer minecraft-data already knows 1.21.11 natively.
+// Compatibility shim must run before mineflayer/minecraft-protocol load their
+// supported-version lists. Older minecraft-data builds parse 1.21.11 with the
+// 1.21.4 data set; newer builds know 1.21.11 natively.
+let native12111Supported = false;
 try {
   const mcData = require('minecraft-data');
-  if (!mcData.versionsByMinecraftVersion.pc['1.21.11']) {
+  native12111Supported = Boolean(mcData.versionsByMinecraftVersion.pc['1.21.11']);
+  if (!native12111Supported) {
     const v1214 = mcData.versionsByMinecraftVersion.pc['1.21.4'];
     if (v1214) {
       mcData.versionsByMinecraftVersion.pc['1.21.11'] = v1214;
@@ -21,6 +23,17 @@ try {
   }
 } catch (err) {
   console.warn('[配置] minecraft-data 兼容垫片未启用:', err.message);
+}
+
+const mineflayer = require('mineflayer');
+
+function resolveBotVersion(version, nativeSupported = native12111Supported) {
+  if (version === 'auto') return false;
+  // Some deployed dependency sets still reject 1.21.11 during mineflayer
+  // initialization even after the data shim. Use the compatible 1.21.4
+  // protocol in that case while keeping the user's configured version.
+  if (version === '1.21.11' && !nativeSupported) return '1.21.4';
+  return version;
 }
 
 const DEFAULT_BOTS = [
@@ -580,7 +593,7 @@ function createApp(options = {}) {
       host: config.host,
       port: config.port,
       username: config.username,
-      version: config.version === 'auto' ? false : config.version,
+      version: resolveBotVersion(config.version),
       auth: config.auth
     };
 
@@ -858,6 +871,7 @@ module.exports = {
   loadConfigs,
   normalizeBot,
   normalizeBotList,
+  resolveBotVersion,
   saveConfigs,
   seedConfigsFromEnv
 };
