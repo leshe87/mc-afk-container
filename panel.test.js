@@ -1,0 +1,206 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { createApp, normalizeBot } = require('./index');
+
+function fakeBotFactory(calls) {
+  return (options) => {
+    const bot = new EventEmitter();
+    bot.username = options.username;
+    bot.entity = null;
+    bot.quitCalls = 0;
+    bot.quit = () => {
+      bot.quitCalls += 1;
+      bot.emit('end', 'manualQuit');
+    };
+    bot.look = () => {};
+    bot.setControlState = () => {};
+    bot.swingArm = () => {};
+    calls.push({ options, bot });
+    return bot;
+  };
+}
+
+async function listen(app) {
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  return {
+    server,
+    baseUrl: `http://127.0.0.1:${server.address().port}`
+  };
+}
+
+async function request(baseUrl, method, pathname, body) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  return { status: response.status, json: await response.json() };
+}
+
+test('normalizeBot validates the complete account object', () => {
+  assert.deepEqual(
+    normalizeBot({
+      id: 'falixaaa',
+      host: 'qawqaw.falixsrv.me',
+      port: '25618',
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline'
+    }),
+    {
+      id: 'falixaaa',
+      host: 'qawqaw.falixsrv.me',
+      port: 25618,
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline'
+    }
+  );
+  assert.throws(
+    () => normalizeBot({ id: 'bad id', host: 'https://example.com', port: 0, username: 'x', version: 'latest', auth: 'mojang' }),
+    /id 只能/
+  );
+});
+
+test('panel API creates, edits, deletes and persists bots in a local file', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-afk-panel-test-'));
+  const calls = [];
+  const seedConfigs = [
+    {
+      id: 'falixaaa',
+      host: 'qawqaw.falixsrv.me',
+      port: 25618,
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline'
+    }
+  ];
+
+  let instance = createApp({
+    dataDir,
+    seedConfigs,
+    botFactory: fakeBotFactory(calls),
+    autoStart: false,
+    reconnectDelayMs: 10,
+    socketReconnectDelayMs: 10
+  });
+  let running = await listen(instance.app);
+
+  try {
+    let result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.equal(result.status, 200);
+    assert.equal(result.json.bots.length, 1);
+    assert.equal(result.json.bots[0].id, 'falixaaa');
+
+    result = await request(running.baseUrl, 'POST', '/api/bots', {
+      id: 'premium',
+      host: 'mc.example.com',
+      port: 25565,
+      username: 'owner@example.com',
+      version: 'auto',
+      auth: 'microsoft'
+    });
+    assert.equal(result.status, 201);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.version, false);
+    assert.equal(calls[0].options.auth, 'microsoft');
+    assert.ok(calls[0].options.profilesFolder.endsWith(path.join('auth')));
+    calls[0].options.onMsaCode({
+      verification_uri: 'https://www.microsoft.com/link',
+      user_code: 'ABCD-EFGH'
+    });
+    result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.match(result.json.bots[1].authMessage, /ABCD-EFGH/);
+
+    result = await request(running.baseUrl, 'POST', '/api/bots', {
+      id: 'premium',
+      host: 'duplicate.example.com',
+      port: 25565,
+      username: 'duplicate',
+      version: '1.20.4',
+      auth: 'offline'
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.json.error, /id 已存在/);
+
+    // Renaming only the id must not reconnect the bot.
+    result = await request(running.baseUrl, 'PUT', '/api/bots/falixaaa', {
+      id: 'qawqaw-bot',
+      host: 'qawqaw.falixsrv.me',
+      port: 25618,
+      username: 'falixaaa',
+      version: '1.21.11',
+      auth: 'offline'
+    });
+    assert.equal(result.status, 200);
+    assert.equal(calls.length, 1);
+
+    // Changing connection fields stops the old bot and starts a new one.
+    result = await request(running.baseUrl, 'PUT', '/api/bots/qawqaw-bot', {
+      id: 'qawqaw-bot',
+      host: 'new.example.com',
+      port: 25566,
+      username: 'new_name',
+      version: '1.20.4',
+      auth: 'offline'
+    });
+    assert.equal(result.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].options.host, 'new.example.com');
+    assert.equal(calls[1].options.port, 25566);
+
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'bots.json'), 'utf8'));
+    assert.equal(saved.length, 2);
+    assert.equal(saved[0].host, 'new.example.com');
+  } finally {
+    instance.close();
+    await new Promise((resolve) => running.server.close(resolve));
+  }
+
+  // A fresh app instance reads the local file instead of the seed config.
+  const restartCalls = [];
+  instance = createApp({
+    dataDir,
+    seedConfigs,
+    botFactory: fakeBotFactory(restartCalls),
+    autoStart: false
+  });
+  running = await listen(instance.app);
+  try {
+    let result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.deepEqual(
+      result.json.bots.map((bot) => bot.id),
+      ['qawqaw-bot', 'premium']
+    );
+
+    result = await request(running.baseUrl, 'DELETE', '/api/bots/premium');
+    assert.equal(result.status, 200);
+    result = await request(running.baseUrl, 'DELETE', '/api/bots/qawqaw-bot');
+    assert.equal(result.status, 200);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, 'bots.json'), 'utf8')), []);
+  } finally {
+    instance.close();
+    await new Promise((resolve) => running.server.close(resolve));
+  }
+
+  // An explicitly empty local file is respected after restart.
+  instance = createApp({
+    dataDir,
+    seedConfigs,
+    botFactory: fakeBotFactory([]),
+    autoStart: false
+  });
+  try {
+    assert.deepEqual(instance.getConfigs(), []);
+  } finally {
+    instance.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

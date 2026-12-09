@@ -1,390 +1,863 @@
-const express = require('express');
-const mineflayer = require('mineflayer');
-const app = express();
-const PORT = process.env.PORT || 3000;
+'use strict';
 
-// 兼容垫片：强制用 1.21.4 解析器兼容 1.21.11
-const mcData = require('minecraft-data');
-if (!mcData.versionsByMinecraftVersion.pc['1.21.11']) {
+const express = require('express');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const mineflayer = require('mineflayer');
+
+// Compatibility shim: let older minecraft-data builds parse 1.21.11 with the
+// 1.21.4 data set. Newer minecraft-data already knows 1.21.11 natively.
+try {
+  const mcData = require('minecraft-data');
+  if (!mcData.versionsByMinecraftVersion.pc['1.21.11']) {
     const v1214 = mcData.versionsByMinecraftVersion.pc['1.21.4'];
     if (v1214) {
-        mcData.versionsByMinecraftVersion.pc['1.21.11'] = v1214;
+      mcData.versionsByMinecraftVersion.pc['1.21.11'] = v1214;
+      if (!mcData.supportedVersions.pc.includes('1.21.11')) {
         mcData.supportedVersions.pc.push('1.21.11');
+      }
     }
+  }
+} catch (err) {
+  console.warn('[配置] minecraft-data 兼容垫片未启用:', err.message);
 }
 
-function botStatus(botState) {
-    const online = botState.activeBot && botState.activeBot.entity;
-    return {
-        id: botState.id,
-        username: botState.options.username,
-        host: botState.options.host + ':' + botState.options.port,
-        version: botState.options.version,
-        auth: botState.options.auth,
-        status: online ? 'online' : (botState.isReconnecting ? 'reconnecting' : 'offline'),
-        lastOnline: botState.lastOnline || null,
-        lastEvent: botState.lastEvent || '',
-        reconnects: botState.reconnects || 0
-    };
+const DEFAULT_BOTS = [
+  {
+    id: 'falixaaa',
+    host: 'qawqaw.falixsrv.me',
+    port: 25618,
+    username: 'falixaaa',
+    version: '1.21.11',
+    auth: 'offline'
+  },
+  {
+    id: 'falixbbb',
+    host: 'falixbbb.falixsrv.me',
+    port: 21813,
+    username: 'falixbbb',
+    version: '1.21.11',
+    auth: 'offline'
+  }
+];
+
+const MAX_BOTS = (() => {
+  const parsed = Number.parseInt(process.env.MAX_BOTS || '5', 10);
+  if (!Number.isFinite(parsed)) return 5;
+  return Math.min(20, Math.max(1, parsed));
+})();
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-// 面板：深色玻璃风，和 Falix 面板同一套感觉
-// 注意：外层用模板字符串，里面的客户端 JS 只用单引号拼接，不用反引号和 ${}，避免嵌套冲突。
+function normalizeBot(input) {
+  if (!isPlainObject(input)) {
+    throw new Error('账号配置必须是对象');
+  }
+
+  const config = {
+    id: String(input.id == null ? '' : input.id).trim(),
+    host: String(input.host == null ? '' : input.host).trim(),
+    port: Number(input.port),
+    username: String(input.username == null ? '' : input.username).trim(),
+    version: String(input.version == null || input.version === '' ? '1.21.11' : input.version).trim(),
+    auth: String(input.auth == null || input.auth === '' ? 'offline' : input.auth).trim().toLowerCase()
+  };
+
+  const errors = [];
+
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(config.id)) {
+    errors.push('id 只能包含字母、数字、下划线和连字符，且不能以符号开头');
+  }
+
+  if (
+    !config.host ||
+    config.host.length > 253 ||
+    /[\s/:?#@]/.test(config.host) ||
+    !/^[A-Za-z0-9._-]+$/.test(config.host) ||
+    config.host.startsWith('.') ||
+    config.host.endsWith('.') ||
+    config.host.includes('..')
+  ) {
+    errors.push('host 必须是服务器域名或 IP，不要带协议、路径或端口');
+  }
+
+  if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
+    errors.push('port 必须是 1–65535 的整数');
+  }
+
+  if (!config.username || config.username.length > 128 || /[\u0000-\u001f\u007f]/.test(config.username)) {
+    errors.push('username 不能为空');
+  } else if (config.auth === 'microsoft') {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(config.username)) {
+      errors.push('auth 为 microsoft 时，username 必须填微软账号邮箱');
+    }
+  } else if (!/^[A-Za-z0-9_]{3,16}$/.test(config.username)) {
+    errors.push('offline username 必须是 3–16 位字母、数字或下划线');
+  }
+
+  if (config.version !== 'auto' && !/^\d+\.\d+(?:\.\d+)?$/.test(config.version)) {
+    errors.push('version 必须形如 1.21.11，或填 auto 自动检测');
+  }
+
+  if (!['offline', 'microsoft'].includes(config.auth)) {
+    errors.push('auth 只能是 offline 或 microsoft');
+  }
+
+  if (errors.length) {
+    throw new Error(errors.join('；'));
+  }
+
+  return config;
+}
+
+function normalizeBotList(list, options = {}) {
+  if (!Array.isArray(list)) {
+    throw new Error('账号配置必须是数组');
+  }
+  const maxBots = options.maxBots || MAX_BOTS;
+  if (list.length > maxBots) {
+    throw new Error(`账号数量不能超过 ${maxBots} 个`);
+  }
+
+  const configs = list.map(normalizeBot);
+  const seen = new Set();
+  for (const config of configs) {
+    if (seen.has(config.id)) {
+      throw new Error(`id 重复：${config.id}`);
+    }
+    seen.add(config.id);
+  }
+  return configs;
+}
+
+function seedConfigsFromEnv(env = process.env) {
+  if (env.MC_BOTS) {
+    try {
+      return normalizeBotList(JSON.parse(env.MC_BOTS));
+    } catch (err) {
+      console.error('[配置错误] MC_BOTS 解析失败，改用默认账号:', err.message);
+    }
+  }
+
+  if (env.MC_HOST) {
+    return normalizeBotList([
+      {
+        id: env.MC_ID || 'bot-1',
+        host: env.MC_HOST,
+        port: env.MC_PORT || 25565,
+        username: env.MC_USER || 'Container_Bot',
+        version: env.MC_VERSION || '1.21.11',
+        auth: env.MC_AUTH || 'offline'
+      }
+    ]);
+  }
+
+  return normalizeBotList(DEFAULT_BOTS);
+}
+
+function chooseDataDir() {
+  const candidates = [];
+  if (process.env.MC_DATA_DIR) candidates.push(process.env.MC_DATA_DIR);
+  candidates.push(path.join(__dirname, 'data'));
+  candidates.push(path.join(os.tmpdir(), 'mc-afk-data'));
+
+  for (const candidate of candidates) {
+    try {
+      fs.mkdirSync(candidate, { recursive: true });
+      const probe = path.join(candidate, '.write-test');
+      fs.writeFileSync(probe, 'ok');
+      fs.unlinkSync(probe);
+      return candidate;
+    } catch (err) {
+      // Try the next candidate. Hostless may mount the app directory read-only.
+    }
+  }
+
+  return path.join(os.tmpdir(), 'mc-afk-data');
+}
+
+function saveConfigs(configFile, configs) {
+  const normalized = normalizeBotList(configs);
+  const dir = path.dirname(configFile);
+  fs.mkdirSync(dir, { recursive: true });
+
+  if (fs.existsSync(configFile)) {
+    try {
+      fs.copyFileSync(configFile, `${configFile}.bak`);
+    } catch (err) {
+      console.warn('[配置] 备份旧配置失败:', err.message);
+    }
+  }
+
+  const tempFile = `${configFile}.tmp-${process.pid}-${Date.now()}`;
+  const content = `${JSON.stringify(normalized, null, 2)}\n`;
+  const fd = fs.openSync(tempFile, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tempFile, configFile);
+  return normalized;
+}
+
+function loadConfigs(configFile, seedConfigs) {
+  if (fs.existsSync(configFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      return {
+        configs: normalizeBotList(parsed),
+        source: 'local-file'
+      };
+    } catch (err) {
+      const corruptFile = `${configFile}.corrupt-${Date.now()}`;
+      console.error(`[配置错误] 本地配置损坏，已改名为 ${corruptFile}:`, err.message);
+      try {
+        fs.renameSync(configFile, corruptFile);
+      } catch (renameErr) {
+        console.error('[配置错误] 损坏配置改名失败:', renameErr.message);
+      }
+    }
+  }
+
+  const configs = normalizeBotList(seedConfigs || seedConfigsFromEnv());
+  try {
+    saveConfigs(configFile, configs);
+  } catch (err) {
+    console.warn('[配置] 初始配置写入本地文件失败，本次先在内存运行:', err.message);
+  }
+  return { configs, source: 'seed' };
+}
+
+function connectionKey(config) {
+  return [config.host, config.port, config.username, config.version, config.auth].join('|');
+}
+
 const DASHBOARD_HTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MC 挂机机器人</title><style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh;color:#e8eef7;background:linear-gradient(160deg,#0b1220 0%,#0f1b33 45%,#12263f 100%) fixed}
 body::before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(600px 300px at 15% 0%,rgba(56,189,248,.14),transparent 60%),radial-gradient(500px 300px at 90% 10%,rgba(99,102,241,.16),transparent 60%)}
-.wrap{position:relative;max-width:1060px;margin:0 auto;padding:28px 18px 60px}
-header{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:20px}
-h1{font-size:28px;letter-spacing:.5px}
-h1 span{color:#38bdf8}
-.sub{color:#93a5bd;font-size:13px;margin-top:6px}
+.wrap{position:relative;max-width:1120px;margin:0 auto;padding:28px 18px 60px}
+header{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font-size:28px;letter-spacing:.5px}h1 span{color:#38bdf8}
+.sub{color:#93a5bd;font-size:13px;margin-top:6px;line-height:1.6}
 .pill{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(10px);font-size:13px}
-.dot{width:9px;height:9px;border-radius:50%;background:#94a3b8}
-.dot.on{background:#22c55e;box-shadow:0 0 10px #22c55e}
-.dot.off{background:#ef4444;box-shadow:0 0 10px #ef4444}
-.dot.mid{background:#f59e0b;box-shadow:0 0 10px #f59e0b}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.dot{width:9px;height:9px;border-radius:50%;background:#94a3b8}.dot.on{background:#22c55e;box-shadow:0 0 10px #22c55e}.dot.off{background:#ef4444;box-shadow:0 0 10px #ef4444}.dot.mid{background:#f59e0b;box-shadow:0 0 10px #f59e0b}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px}
 .card{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:18px;backdrop-filter:blur(14px);box-shadow:0 10px 30px rgba(0,0,0,.25)}
-.card h2{font-size:17px;display:flex;align-items:center;gap:10px}
-.card h2 .id{color:#7d8aa5;font-size:12px;font-weight:400}
-.status{margin-left:auto;font-size:12px;padding:4px 10px;border-radius:999px;font-weight:600}
+.add-card{margin-bottom:16px}
+.card h2{font-size:17px;display:flex;align-items:center;gap:10px}.card h2 .id{color:#7d8aa5;font-size:12px;font-weight:400}
+.status{margin-left:auto;font-size:12px;padding:4px 10px;border-radius:999px;font-weight:600;white-space:nowrap}
 .status.online{background:rgba(34,197,94,.18);color:#4ade80;border:1px solid rgba(34,197,94,.35)}
 .status.offline{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}
 .status.reconnecting{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
-.meta{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;color:#aebdd4;font-size:12.5px}
-.meta b{color:#e8eef7;font-weight:600}
-.note{margin-top:12px;font-size:12.5px;color:#8fa1bd;line-height:1.6;word-break:break-all}
-.note.warn{color:#fbbf24}
-button{appearance:none;border:0;cursor:pointer;font-size:14px;font-weight:600;padding:10px 16px;border-radius:12px;color:#fff;background:linear-gradient(135deg,#0ea5e9,#6366f1);box-shadow:0 6px 18px rgba(14,165,233,.35)}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;color:#aebdd4;font-size:12.5px}.meta b{color:#e8eef7;font-weight:600}
+.form{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.field{display:flex;flex-direction:column;gap:5px}.field.wide{grid-column:1/-1}
+label{font-size:12px;color:#93a5bd}
+input,select{width:100%;border:1px solid rgba(255,255,255,.16);border-radius:10px;background:rgba(2,6,23,.42);color:#e8eef7;padding:9px 10px;font-size:14px;outline:none}
+input:focus,select:focus{border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.16)}
+.actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}
+button{appearance:none;border:0;cursor:pointer;font-size:14px;font-weight:600;padding:10px 15px;border-radius:12px;color:#fff;background:linear-gradient(135deg,#0ea5e9,#6366f1);box-shadow:0 6px 18px rgba(14,165,233,.28)}
 button.ghost{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.16);box-shadow:none;color:#dbe7f5}
-@media(max-width:560px){h1{font-size:23px}.wrap{padding:20px 12px 48px}}
-</style></head><body><div class="wrap" id="app"><p class="sub">加载中…</p></div>
+button.danger{background:rgba(239,68,68,.16);border:1px solid rgba(239,68,68,.38);box-shadow:none;color:#fca5a5}
+button:disabled{opacity:.55;cursor:wait}
+.note{margin-top:12px;font-size:12.5px;color:#8fa1bd;line-height:1.6;word-break:break-all}.note.warn{color:#fbbf24}.note.auth{color:#7dd3fc}
+.empty{padding:28px;text-align:center;color:#93a5bd}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(20px);opacity:0;pointer-events:none;transition:.22s;background:rgba(15,23,42,.94);border:1px solid rgba(255,255,255,.16);color:#e8eef7;border-radius:12px;padding:11px 15px;box-shadow:0 12px 32px rgba(0,0,0,.35);max-width:min(92vw,620px);z-index:10}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}.toast.error{border-color:rgba(239,68,68,.55);color:#fecaca}
+@media(max-width:560px){h1{font-size:23px}.wrap{padding:20px 12px 48px}.form{grid-template-columns:1fr}.field.wide{grid-column:auto}}
+</style></head><body><div class="wrap" id="app"><p class="sub">加载中…</p></div><div class="toast" id="toast"></div>
+<datalist id="versions"><option value="auto"></option><option value="1.21.11"></option><option value="1.21.4"></option><option value="1.20.4"></option><option value="1.20.1"></option><option value="1.19.4"></option><option value="1.18.2"></option><option value="1.16.5"></option><option value="1.12.2"></option><option value="1.8.9"></option></datalist>
 <script>
+var renderedIds = "";
 function fmtTime(ts){ if(!ts) return "—"; var d=new Date(ts); var p=function(n){return (n<10?"0":"")+n;}; return p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds()); }
-function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
 function statusText(st){ return st==="online" ? "在线" : st==="reconnecting" ? "重连中" : "离线"; }
-function statusDot(st){ return st==="online" ? "on" : st==="reconnecting" ? "mid" : "off"; }
-async function load(){
-  try {
-    var r = await fetch("/api/status");
-    var j = await r.json();
-    render(j);
-  } catch(e){
-    document.getElementById("app").innerHTML = '<p class="sub">加载失败：' + esc(e.message) + '</p>';
-  }
+function toast(message,isError){
+  var el=document.getElementById("toast");
+  el.textContent=message;
+  el.className="toast show" + (isError ? " error" : "");
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer=setTimeout(function(){ el.className="toast"; },3600);
+}
+async function api(method,url,body){
+  var options={method:method,headers:{"Content-Type":"application/json"}};
+  if(body!==undefined) options.body=JSON.stringify(body);
+  var r=await fetch(url,options);
+  var j=await r.json().catch(function(){ return {}; });
+  if(!r.ok || j.ok===false) throw new Error(j.error || ("请求失败 HTTP " + r.status));
+  return j;
+}
+function field(label,name,value,type,wide,extra){
+  return '<div class="field' + (wide ? ' wide' : '') + '"><label>' + esc(label) + '</label>'
+    + '<input data-field="' + esc(name) + '" type="' + esc(type || 'text') + '" value="' + esc(value) + '" ' + (extra || '') + '></div>';
+}
+function authField(value){
+  return '<div class="field"><label>auth 登录方式</label><select data-field="auth">'
+    + '<option value="offline"' + (value==="offline" ? ' selected' : '') + '>offline 离线</option>'
+    + '<option value="microsoft"' + (value==="microsoft" ? ' selected' : '') + '>microsoft 正版</option>'
+    + '</select></div>';
+}
+function configForm(b,prefix){
+  return '<div class="form" data-form="' + esc(prefix) + '">'
+    + field('id 唯一标识','id',b.id,'text',false,'autocomplete="off"')
+    + field('username 用户名 / 微软邮箱','username',b.username,'text',false,'autocomplete="off"')
+    + field('host 服务器地址','host',b.host,'text',true,'autocomplete="off" placeholder="example.com"')
+    + field('port 端口','port',b.port,'number',false,'min="1" max="65535" step="1"')
+    + field('version 版本','version',b.version,'text',false,'list="versions" autocomplete="off"')
+    + authField(b.auth)
+    + '</div>';
+}
+function botCard(b){
+  var html='<section class="card" data-card="' + esc(b.id) + '"><h2><span data-role="title">' + esc(b.username) + '</span> <span class="id">' + esc(b.id) + '</span>'
+    + '<span class="status ' + esc(b.status) + '" data-role="status">' + statusText(b.status) + '</span></h2>';
+  html += '<div class="meta"><span>服务器 <b data-role="server">' + esc(b.host + ':' + b.port) + '</b></span>'
+    + '<span>版本 <b data-role="version">' + esc(b.version) + '</b></span>'
+    + '<span>登录 <b data-role="auth">' + esc(b.auth) + '</b></span>'
+    + '<span>重连 <b data-role="reconnects">' + esc(b.reconnects) + ' 次</b></span>'
+    + '<span>上次在线 <b data-role="lastOnline">' + fmtTime(b.lastOnline) + '</b></span></div>';
+  html += '<p class="note auth" data-role="authMessage"' + (b.authMessage ? '' : ' style="display:none"') + '>' + esc(b.authMessage || '') + '</p>';
+  html += '<p class="note warn" data-role="lastEvent"' + (b.lastEvent ? '' : ' style="display:none"') + '>' + esc(b.lastEvent || '') + '</p>';
+  html += configForm(b,'edit');
+  html += '<div class="actions"><button data-action="save" data-id="' + esc(b.id) + '">保存并重连</button>'
+    + '<button class="ghost" data-action="reconnect" data-id="' + esc(b.id) + '">立即重连</button>'
+    + '<button class="danger" data-action="delete" data-id="' + esc(b.id) + '">删除账号</button></div></section>';
+  return html;
 }
 function render(j){
-  var bots = j.bots || [];
-  var online = bots.filter(function(b){ return b.status==="online"; }).length;
-  var html = '<header><div><h1>MC <span>挂机机器人</span></h1>'
-    + '<p class="sub">mineflayer 多账号防挂机 · 每 18~22 秒做一次动作 · 上次刷新 ' + fmtTime(Date.now()) + '</p></div>'
-    + '<div style="display:flex;gap:10px;align-items:center"><span class="pill"><span class="dot ' + (online===bots.length && bots.length ? "on" : "off") + '"></span>' + online + " / " + bots.length + ' 在线</span>'
-    + '<button class="ghost" onclick="load()">刷新</button></div></header>';
-  html += '<div class="grid">';
-  bots.forEach(function(b){
-    html += '<section class="card"><h2>' + esc(b.username) + ' <span class="id">' + esc(b.id) + '</span>'
-      + '<span class="status ' + esc(b.status) + '">' + statusText(b.status) + '</span></h2>';
-    html += '<div class="meta">';
-    html += '<span>服务器 <b>' + esc(b.host) + '</b></span>';
-    html += '<span>版本 <b>' + esc(b.version) + '</b></span>';
-    html += '<span>登录 <b>' + esc(b.auth) + '</b></span>';
-    html += '<span>重连 <b>' + b.reconnects + ' 次</b></span>';
-    html += '<span>上次在线 <b>' + fmtTime(b.lastOnline) + '</b></span></div>';
-    if(b.lastEvent) html += '<p class="note warn">' + esc(b.lastEvent) + '</p>';
-    if(b.auth === "offline" && b.host.indexOf("minehut") !== -1){
-      html += '<p class="note">Minehut 强制正版验证，离线号进不去，要改 auth: microsoft 并用买过 Java 版的微软账号登录。</p>';
-    }
-    html += '</section>';
-  });
-  html += '</div>';
-  document.getElementById("app").innerHTML = html;
+  var bots=j.bots || [];
+  renderedIds=bots.map(function(b){return b.id;}).join('|');
+  var online=bots.filter(function(b){return b.status==="online";}).length;
+  var html='<header><div><h1>MC <span>挂机机器人</span></h1>'
+    + '<p class="sub">mineflayer 多账号防挂机 · 配置保存在本地文件 · 测试阶段未加管理密码 · 上次刷新 ' + fmtTime(Date.now()) + '</p></div>'
+    + '<div style="display:flex;gap:10px;align-items:center"><span class="pill"><span class="dot ' + (online===bots.length && bots.length ? 'on' : 'off') + '"></span>' + online + ' / ' + bots.length + ' 在线</span>'
+    + '<button class="ghost" data-action="refresh">刷新</button></div></header>';
+  html += '<section class="card add-card"><h2>新增账号</h2><p class="sub">auth 为 microsoft 时，username 填微软账号邮箱；首次连接会在对应卡片显示设备授权提示。</p>'
+    + configForm({id:'',host:'',port:25565,username:'',version:'1.21.11',auth:'offline'},'add')
+    + '<div class="actions"><button data-action="add">新增并连接</button></div></section>';
+  if(bots.length){
+    html += '<div class="grid">' + bots.map(botCard).join('') + '</div>';
+  } else {
+    html += '<section class="card empty">当前没有账号，使用上面的表单新增。</section>';
+  }
+  document.getElementById('app').innerHTML=html;
 }
-load();
-setInterval(load, 15000);
+function updateStatus(j){
+  var bots=j.bots || [];
+  var ids=bots.map(function(b){return b.id;}).join('|');
+  if(ids!==renderedIds){ render(j); return; }
+  bots.forEach(function(b){
+    var card=document.querySelector('[data-card="' + CSS.escape(b.id) + '"]');
+    if(!card) return;
+    var status=card.querySelector('[data-role="status"]');
+    status.className='status ' + b.status;
+    status.textContent=statusText(b.status);
+    card.querySelector('[data-role="server"]').textContent=b.host + ':' + b.port;
+    card.querySelector('[data-role="version"]').textContent=b.version;
+    card.querySelector('[data-role="auth"]').textContent=b.auth;
+    card.querySelector('[data-role="reconnects"]').textContent=b.reconnects + ' 次';
+    card.querySelector('[data-role="lastOnline"]').textContent=fmtTime(b.lastOnline);
+    var authMessage=card.querySelector('[data-role="authMessage"]');
+    authMessage.textContent=b.authMessage || '';
+    authMessage.style.display=b.authMessage ? '' : 'none';
+    var lastEvent=card.querySelector('[data-role="lastEvent"]');
+    lastEvent.textContent=b.lastEvent || '';
+    lastEvent.style.display=b.lastEvent ? '' : 'none';
+  });
+}
+async function load(force){
+  try{
+    var j=await api('GET','/api/status');
+    if(force || !renderedIds) render(j); else updateStatus(j);
+  }catch(e){
+    if(force || !renderedIds) document.getElementById('app').innerHTML='<p class="sub">加载失败：' + esc(e.message) + '</p>';
+  }
+}
+function collect(container){
+  var result={};
+  container.querySelectorAll('[data-field]').forEach(function(input){
+    result[input.getAttribute('data-field')]=input.value.trim();
+  });
+  result.port=Number(result.port);
+  return result;
+}
+async function runButton(button,fn,success){
+  button.disabled=true;
+  try{
+    await fn();
+    toast(success,false);
+    await load(true);
+  }catch(e){
+    toast(e.message,true);
+  }finally{
+    button.disabled=false;
+  }
+}
+document.addEventListener('click',function(event){
+  var button=event.target.closest('button[data-action]');
+  if(!button) return;
+  var action=button.getAttribute('data-action');
+  var id=button.getAttribute('data-id');
+  if(action==='refresh'){ load(true); return; }
+  if(action==='add'){
+    var addCard=button.closest('.card');
+    runButton(button,function(){ return api('POST','/api/bots',collect(addCard)); },'账号已新增，正在连接');
+    return;
+  }
+  if(action==='save'){
+    var card=button.closest('.card');
+    runButton(button,function(){ return api('PUT','/api/bots/' + encodeURIComponent(id),collect(card)); },'配置已保存');
+    return;
+  }
+  if(action==='reconnect'){
+    runButton(button,function(){ return api('POST','/api/bots/' + encodeURIComponent(id) + '/reconnect',{}); },'已触发重连');
+    return;
+  }
+  if(action==='delete'){
+    if(!confirm('确定删除账号 ' + id + ' 吗？bot 会立即停止。')) return;
+    runButton(button,function(){ return api('DELETE','/api/bots/' + encodeURIComponent(id)); },'账号已删除');
+  }
+});
+load(true);
+setInterval(function(){ load(false); },15000);
 </script></body></html>`;
 
-app.get('/', (req, res) => {
-    res.type('html').send(DASHBOARD_HTML);
-});
+function createApp(options = {}) {
+  const dataDir = options.dataDir || chooseDataDir();
+  const configFile = options.configFile || path.join(dataDir, 'bots.json');
+  const authDir = options.authDir || path.join(dataDir, 'auth');
+  const botFactory = options.botFactory || ((botOptions) => mineflayer.createBot(botOptions));
+  const reconnectDelayMs = options.reconnectDelayMs || 15000;
+  const socketReconnectDelayMs = options.socketReconnectDelayMs || 25000;
+  const loaded = loadConfigs(configFile, options.seedConfigs);
+  let configs = loaded.configs;
+  const runtimes = new Map();
+  let mutationQueue = Promise.resolve();
+  let closed = false;
 
-app.get('/api/status', (req, res) => {
-    res.json({
-        message: 'Minecraft Multi-AFK 容器正在运行中...',
-        bots: bots.map(botStatus)
-    });
-});
+  fs.mkdirSync(dataDir, { recursive: true });
 
-app.get('/health', (req, res) => {
-    res.json({ ok: true, botCount: bots.length });
-});
+  function createRuntime(config) {
+    return {
+      config: { ...config },
+      bot: null,
+      afkTimer: null,
+      reconnectTimer: null,
+      reconnecting: false,
+      stopped: false,
+      generation: 0,
+      lastOnline: null,
+      lastEvent: '',
+      authMessage: '',
+      reconnects: 0
+    };
+  }
 
-app.listen(PORT, '0.0.0.0', () => console.log(`网页服务已成功绑定端口: ${PORT}`));
+  for (const config of configs) {
+    runtimes.set(config.id, createRuntime(config));
+  }
 
-/**
- * ==================== 硬编码多账号（方式二） ====================
- * 如果没有设置环境变量 MC_BOTS / MC_HOST，就会使用这里的配置。
- * 直接在这个数组里添加或修改账号即可。
- */
-const HARDCODED_BOTS = [
-    {
-        id: 'falixaaa',
-        host: 'qawqaw.falixsrv.me',
-        port: 25618,
-        username: 'falixaaa',
-        version: '1.21.11',
-        auth: 'offline'
-    },
-    {
-        id: 'falixbbb',
-        host: 'falixbbb.falixsrv.me',
-        port: 21813,
-        username: 'falixbbb',
-        version: '1.21.11',
-        auth: 'offline'
-    },
-    // 继续往下加即可
-];
+  function statusOf(runtime) {
+    const online = Boolean(runtime.bot && runtime.bot.entity);
+    return {
+      ...runtime.config,
+      status: online ? 'online' : runtime.reconnecting ? 'reconnecting' : 'offline',
+      lastOnline: runtime.lastOnline,
+      lastEvent: runtime.lastEvent,
+      authMessage: runtime.authMessage,
+      reconnects: runtime.reconnects
+    };
+  }
 
-/**
- * 解析多账号配置
- * 优先级：
- * 1. 环境变量 MC_BOTS = JSON 数组字符串（推荐）
- * 2. 旧版单账号环境变量：MC_HOST / MC_PORT / MC_USER / MC_VERSION / MC_AUTH
- * 3. 代码中的 HARDCODED_BOTS 硬编码列表
- */
-function loadBotConfigs() {
-    const configs = [];
-
-    // 1. 优先使用 MC_BOTS JSON
-    if (process.env.MC_BOTS) {
-        try {
-            const parsed = JSON.parse(process.env.MC_BOTS);
-            if (Array.isArray(parsed)) {
-                parsed.forEach((item, idx) => {
-                    if (item.host && item.username) {
-                        configs.push({
-                            id: item.id || `bot-${idx + 1}`,
-                            host: item.host,
-                            port: parseInt(item.port) || 25565,
-                            username: item.username,
-                            version: item.version || '1.21.1',
-                            auth: item.auth || 'offline' // offline / microsoft / mojang
-                        });
-                    }
-                });
-            }
-        } catch (e) {
-            console.error('[配置错误] MC_BOTS JSON 解析失败:', e.message);
-        }
+  function clearTimers(runtime) {
+    if (runtime.afkTimer) {
+      clearInterval(runtime.afkTimer);
+      runtime.afkTimer = null;
     }
-
-    // 2. 兼容旧版单账号环境变量
-    if (configs.length === 0) {
-        const host = process.env.MC_HOST;
-        const username = process.env.MC_USER || 'Container_Bot';
-        if (host) {
-            configs.push({
-                id: 'bot-1',
-                host: host,
-                port: parseInt(process.env.MC_PORT) || 25565,
-                username: username,
-                version: process.env.MC_VERSION || '1.21.1',
-                auth: process.env.MC_AUTH || 'offline'
-            });
-        }
+    if (runtime.reconnectTimer) {
+      clearTimeout(runtime.reconnectTimer);
+      runtime.reconnectTimer = null;
     }
+  }
 
-    // 3. 如果环境变量都没有，使用代码里硬编码的多账号
-    if (configs.length === 0) {
-        console.log('[配置] 未检测到环境变量，使用 HARDCODED_BOTS 硬编码账号列表');
-        HARDCODED_BOTS.forEach((item, idx) => {
-            if (item.host && item.username) {
-                configs.push({
-                    id: item.id || `bot-${idx + 1}`,
-                    host: item.host,
-                    port: parseInt(item.port) || 25565,
-                    username: item.username,
-                    version: item.version || '1.21.1',
-                    auth: item.auth || 'offline'
-                });
-            }
-        });
+  function stopRuntime(runtime, eventText) {
+    runtime.generation += 1;
+    runtime.stopped = true;
+    runtime.reconnecting = false;
+    clearTimers(runtime);
+    if (runtime.bot) {
+      const bot = runtime.bot;
+      runtime.bot = null;
+      try {
+        if (typeof bot.quit === 'function') bot.quit();
+        else if (typeof bot.end === 'function') bot.end();
+      } catch (err) {
+        // The connection may already be closed.
+      }
     }
+    if (eventText) runtime.lastEvent = eventText;
+  }
 
-    // 最终兜底（防止硬编码也空）
-    if (configs.length === 0) {
-        console.warn('[警告] 未检测到任何机器人配置，使用默认单账号示例。');
-        configs.push({
-            id: 'bot-1',
-            host: 'localhost',
-            port: 25565,
-            username: 'Container_Bot',
-            version: '1.21.1',
-            auth: 'offline'
-        });
+  function scheduleReconnect(runtime, generation, delay) {
+    if (
+      closed ||
+      runtime.stopped ||
+      runtime.generation !== generation ||
+      runtime.reconnectTimer ||
+      !runtimes.has(runtime.config.id)
+    ) {
+      return;
     }
-
-    return configs;
-}
-
-const botConfigs = loadBotConfigs();
-console.log(`[配置] 共加载 ${botConfigs.length} 个账号:`);
-botConfigs.forEach(c => console.log(`  - [${c.id}] ${c.username} @ ${c.host}:${c.port} (v${c.version})`));
-
-// 每个 bot 的运行时状态
-const bots = botConfigs.map(cfg => ({
-    id: cfg.id,
-    options: {
-        host: cfg.host,
-        port: cfg.port,
-        username: cfg.username,
-        version: cfg.version,
-        auth: cfg.auth
-    },
-    activeBot: null,
-    afkTimer: null,
-    reconnectTimer: null,
-    isReconnecting: false,
-    lastOnline: null,
-    lastEvent: '',
-    reconnects: 0
-}));
-
-function cleanUp(botState) {
-    if (botState.afkTimer) {
-        clearInterval(botState.afkTimer);
-        botState.afkTimer = null;
-    }
-    if (botState.reconnectTimer) {
-        clearTimeout(botState.reconnectTimer);
-        botState.reconnectTimer = null;
-    }
-    if (botState.activeBot) {
-        try { botState.activeBot.quit(); } catch (e) {}
-        botState.activeBot = null;
-    }
-}
-
-function triggerReconnect(botState, delay) {
-    if (botState.isReconnecting) return;
-    botState.isReconnecting = true;
-    botState.reconnects = (botState.reconnects || 0) + 1;
-
-    cleanUp(botState);
-    botState.reconnectTimer = setTimeout(() => {
-        botState.isReconnecting = false;
-        startBot(botState);
+    runtime.reconnecting = true;
+    runtime.reconnects += 1;
+    runtime.reconnectTimer = setTimeout(() => {
+      runtime.reconnectTimer = null;
+      runtime.reconnecting = false;
+      startRuntime(runtime);
     }, delay);
-}
+  }
 
-function startBot(botState) {
-    if (botState.isReconnecting) return;
-
-    cleanUp(botState);
-    const opts = botState.options;
-    console.log(`[${botState.id}] [正在连接] ${opts.host}:${opts.port} 用户: ${opts.username}`);
-
-    try {
-        botState.activeBot = mineflayer.createBot(opts);
-    } catch (err) {
-        console.error(`[${botState.id}] [错误] 初始化失败:`, err.message);
-        triggerReconnect(botState, 20000);
+  function startAfk(runtime, generation) {
+    if (runtime.afkTimer) clearInterval(runtime.afkTimer);
+    runtime.afkTimer = setInterval(() => {
+      if (
+        runtime.stopped ||
+        runtime.generation !== generation ||
+        !runtime.bot ||
+        !runtime.bot.entity
+      ) {
         return;
+      }
+      const bot = runtime.bot;
+      try {
+        const yaw = bot.entity.yaw + (Math.random() * 0.8 - 0.4);
+        const pitch = Math.max(
+          -1,
+          Math.min(1, bot.entity.pitch + (Math.random() * 0.4 - 0.2))
+        );
+        bot.look(yaw, pitch, true);
+        bot.setControlState('forward', true);
+        bot.setControlState('sprint', Math.random() > 0.6);
+        setTimeout(() => {
+          if (runtime.bot === bot && runtime.generation === generation) {
+            try {
+              bot.setControlState('forward', false);
+              bot.setControlState('sprint', false);
+            } catch (err) {}
+          }
+        }, 1200 + Math.random() * 600);
+        if (Math.random() < 0.35) {
+          bot.setControlState('jump', true);
+          setTimeout(() => {
+            if (runtime.bot === bot && runtime.generation === generation) {
+              try { bot.setControlState('jump', false); } catch (err) {}
+            }
+          }, 80);
+        }
+        if (Math.random() < 0.4) bot.swingArm('right');
+      } catch (err) {
+        runtime.lastEvent = `防挂机异常：${err.message || err}`;
+        console.error(`[${runtime.config.id}] [ERROR] 防挂机异常:`, err.message || err);
+      }
+    }, 18000 + Math.floor(Math.random() * 4000));
+  }
+
+  function startRuntime(runtime) {
+    if (closed || runtime.stopped || !runtimes.has(runtime.config.id)) return;
+    clearTimers(runtime);
+    runtime.reconnecting = false;
+    runtime.authMessage = '';
+    const generation = ++runtime.generation;
+    const config = runtime.config;
+    const botOptions = {
+      host: config.host,
+      port: config.port,
+      username: config.username,
+      version: config.version === 'auto' ? false : config.version,
+      auth: config.auth
+    };
+
+    if (config.auth === 'microsoft') {
+      fs.mkdirSync(authDir, { recursive: true });
+      botOptions.profilesFolder = authDir;
+      botOptions.onMsaCode = (data) => {
+        if (runtime.generation !== generation || runtime.stopped) return;
+        const uri = data && (data.verification_uri || data.verificationUri || 'https://www.microsoft.com/link');
+        const code = data && (data.user_code || data.userCode || '');
+        runtime.authMessage = code
+          ? `微软授权：打开 ${uri}，输入代码 ${code}`
+          : `微软授权：打开 ${uri} 完成登录`;
+        runtime.lastEvent = '等待微软设备授权';
+        console.log(`[${config.id}] ${runtime.authMessage}`);
+      };
     }
 
-    const bot = botState.activeBot;
+    console.log(`[${config.id}] [正在连接] ${config.host}:${config.port} 用户: ${config.username} 版本: ${config.version} 登录: ${config.auth}`);
+
+    let bot;
+    try {
+      bot = botFactory(botOptions);
+    } catch (err) {
+      runtime.lastEvent = `初始化失败：${err.message || err}`;
+      console.error(`[${config.id}] [错误] 初始化失败:`, err.message || err);
+      scheduleReconnect(runtime, generation, 20000);
+      return;
+    }
+
+    runtime.bot = bot;
+
+    bot.on('login', () => {
+      if (runtime.generation !== generation || runtime.stopped) return;
+      runtime.lastEvent = '已登录，等待进入世界';
+      runtime.authMessage = '';
+    });
 
     bot.on('spawn', () => {
-        console.log(`[${botState.id}] [✔ 成功] ${bot.username} 已进入服务器。强化防挂机已启动。`);
-        botState.isReconnecting = false;
-        botState.lastOnline = Date.now();
-        botState.lastEvent = '';
-
-        if (botState.afkTimer) clearInterval(botState.afkTimer);
-
-        // ==================== 强化防挂机 ====================
-        botState.afkTimer = setInterval(() => {
-            if (!botState.activeBot || !botState.activeBot.entity) return;
-
-            try {
-                // 1. 转视角
-                const yaw = botState.activeBot.entity.yaw + (Math.random() * 0.8 - 0.4);
-                const pitch = Math.max(-1.0, Math.min(1.0, botState.activeBot.entity.pitch + (Math.random() * 0.4 - 0.2)));
-                botState.activeBot.look(yaw, pitch, true);
-
-                // 2. 持续向前走一段时间（关键）
-                botState.activeBot.setControlState('forward', true);
-                botState.activeBot.setControlState('sprint', Math.random() > 0.6);
-
-                const walkTime = 1200 + Math.random() * 600;
-                setTimeout(() => {
-                    if (botState.activeBot) {
-                        botState.activeBot.setControlState('forward', false);
-                        botState.activeBot.setControlState('sprint', false);
-                    }
-                }, walkTime);
-
-                // 3. 偶尔跳跃
-                if (Math.random() < 0.35) {
-                    botState.activeBot.setControlState('jump', true);
-                    setTimeout(() => {
-                        if (botState.activeBot) botState.activeBot.setControlState('jump', false);
-                    }, 80);
-                }
-
-                // 4. 偶尔挥手
-                if (Math.random() < 0.4) {
-                    botState.activeBot.swingArm('right');
-                }
-
-                console.log(`[${botState.id}] [DEBUG] 防挂机动作已执行（行走 ${Math.round(walkTime)}ms）`);
-            } catch (err) {
-                console.error(`[${botState.id}] [ERROR] 防挂机异常:`, err.message);
-            }
-        }, 18000 + Math.floor(Math.random() * 4000)); // 18~22 秒，错开不同 bot
+      if (runtime.generation !== generation || runtime.stopped) return;
+      console.log(`[${config.id}] [✔ 成功] ${bot.username || config.username} 已进入服务器。强化防挂机已启动。`);
+      runtime.reconnecting = false;
+      runtime.lastOnline = Date.now();
+      runtime.lastEvent = '';
+      runtime.authMessage = '';
+      startAfk(runtime, generation);
     });
 
     bot.on('end', (reason) => {
-        console.log(`[${botState.id}] [❌ 掉线] 原因: ${reason}`);
-        botState.lastEvent = '掉线：' + String(reason);
-
-        if (reason === 'socketClosed' || (typeof reason === 'string' && reason.includes('location'))) {
-            console.log(`[${botState.id}] [网络保护] 将在 25 秒后重连...`);
-            triggerReconnect(botState, 25000);
-        } else {
-            triggerReconnect(botState, 15000);
-        }
+      if (runtime.generation !== generation || runtime.stopped) return;
+      console.log(`[${config.id}] [❌ 掉线] 原因: ${reason}`);
+      runtime.lastEvent = `掉线：${String(reason)}`;
+      if (runtime.afkTimer) {
+        clearInterval(runtime.afkTimer);
+        runtime.afkTimer = null;
+      }
+      runtime.bot = null;
+      const delay =
+        reason === 'socketClosed' || String(reason).includes('location')
+          ? socketReconnectDelayMs
+          : reconnectDelayMs;
+      scheduleReconnect(runtime, generation, delay);
     });
 
     bot.on('error', (err) => {
-        console.error(`[${botState.id}] [⚠️ 网络错误]:`, err.message || err);
-        botState.lastEvent = '网络错误：' + (err.message || err);
+      if (runtime.generation !== generation || runtime.stopped) return;
+      const message = err && err.message ? err.message : String(err);
+      console.error(`[${config.id}] [⚠️ 网络错误]:`, message);
+      runtime.lastEvent = `网络错误：${message}`;
     });
 
     bot.on('kicked', (reason) => {
-        console.warn(`[${botState.id}] [被踢出]`, reason);
-        botState.lastEvent = '被踢出：' + String(reason);
+      if (runtime.generation !== generation || runtime.stopped) return;
+      console.warn(`[${config.id}] [被踢出]`, reason);
+      runtime.lastEvent = `被踢出：${String(reason)}`;
     });
+  }
+
+  function startAll() {
+    let index = 0;
+    for (const runtime of runtimes.values()) {
+      runtime.stopped = false;
+      const delay = options.startDelayMs == null ? 3000 + index * 2500 : options.startDelayMs;
+      runtime.reconnectTimer = setTimeout(() => {
+        runtime.reconnectTimer = null;
+        startRuntime(runtime);
+      }, delay);
+      index += 1;
+    }
+  }
+
+  function mutate(operation) {
+    const run = mutationQueue.then(operation, operation);
+    mutationQueue = run.catch(() => {});
+    return run;
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/', (req, res) => {
+    res.type('html').send(DASHBOARD_HTML);
+  });
+
+  app.get('/api/status', (req, res) => {
+    res.json({
+      ok: true,
+      message: 'Minecraft Multi-AFK 容器正在运行中...',
+      configSource: loaded.source,
+      maxBots: MAX_BOTS,
+      bots: [...runtimes.values()].map(statusOf)
+    });
+  });
+
+  app.get('/health', (req, res) => {
+    res.json({ ok: true, botCount: runtimes.size });
+  });
+
+  app.post('/api/bots', async (req, res) => {
+    try {
+      const result = await mutate(() => {
+        const config = normalizeBot(req.body);
+        if (runtimes.has(config.id)) throw new Error(`id 已存在：${config.id}`);
+        const nextConfigs = normalizeBotList([...configs, config]);
+        saveConfigs(configFile, nextConfigs);
+        configs = nextConfigs;
+        const runtime = createRuntime(config);
+        runtimes.set(config.id, runtime);
+        startRuntime(runtime);
+        return statusOf(runtime);
+      });
+      res.status(201).json({ ok: true, bot: result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  app.put('/api/bots/:id', async (req, res) => {
+    try {
+      const result = await mutate(() => {
+        const originalId = req.params.id;
+        const runtime = runtimes.get(originalId);
+        if (!runtime) {
+          const err = new Error(`账号不存在：${originalId}`);
+          err.statusCode = 404;
+          throw err;
+        }
+        const config = normalizeBot(req.body);
+        if (config.id !== originalId && runtimes.has(config.id)) {
+          throw new Error(`id 已存在：${config.id}`);
+        }
+        const nextConfigs = normalizeBotList(
+          configs.map((item) => (item.id === originalId ? config : item))
+        );
+        saveConfigs(configFile, nextConfigs);
+        configs = nextConfigs;
+
+        const connectionChanged = connectionKey(runtime.config) !== connectionKey(config);
+        if (config.id !== originalId) {
+          runtimes.delete(originalId);
+          runtimes.set(config.id, runtime);
+        }
+        runtime.config = { ...config };
+        if (connectionChanged) {
+          stopRuntime(runtime, '配置已更新，正在按新配置重连');
+          runtime.stopped = false;
+          runtime.reconnects = 0;
+          startRuntime(runtime);
+        }
+        return statusOf(runtime);
+      });
+      res.json({ ok: true, bot: result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  app.delete('/api/bots/:id', async (req, res) => {
+    try {
+      await mutate(() => {
+        const id = req.params.id;
+        const runtime = runtimes.get(id);
+        if (!runtime) {
+          const err = new Error(`账号不存在：${id}`);
+          err.statusCode = 404;
+          throw err;
+        }
+        const nextConfigs = configs.filter((item) => item.id !== id);
+        saveConfigs(configFile, nextConfigs);
+        configs = nextConfigs;
+        stopRuntime(runtime, '账号已删除');
+        runtimes.delete(id);
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  app.post('/api/bots/:id/reconnect', async (req, res) => {
+    try {
+      const result = await mutate(() => {
+        const runtime = runtimes.get(req.params.id);
+        if (!runtime) {
+          const err = new Error(`账号不存在：${req.params.id}`);
+          err.statusCode = 404;
+          throw err;
+        }
+        stopRuntime(runtime, '手动重连中');
+        runtime.stopped = false;
+        startRuntime(runtime);
+        return statusOf(runtime);
+      });
+      res.json({ ok: true, bot: result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  app.use((err, req, res, next) => {
+    if (err && err.type === 'entity.parse.failed') {
+      res.status(400).json({ ok: false, error: '请求 JSON 格式不正确' });
+      return;
+    }
+    next(err);
+  });
+
+  if (options.autoStart !== false) {
+    startAll();
+  }
+
+  return {
+    app,
+    configFile,
+    dataDir,
+    getConfigs: () => configs.map((config) => ({ ...config })),
+    getStatus: () => [...runtimes.values()].map(statusOf),
+    startAll,
+    close: () => {
+      closed = true;
+      for (const runtime of runtimes.values()) {
+        stopRuntime(runtime);
+      }
+    }
+  };
 }
 
-// 启动所有 bot，错开启动时间避免同时连接造成压力
-bots.forEach((botState, index) => {
-    const delay = 3000 + index * 2500; // 每个 bot 间隔 2.5 秒启动
-    setTimeout(() => startBot(botState), delay);
-});
+if (require.main === module) {
+  const port = process.env.PORT || 3000;
+  const instance = createApp();
+  console.log(`[配置] 本地配置文件: ${instance.configFile}`);
+  console.log(`[配置] 共加载 ${instance.getConfigs().length} 个账号:`);
+  for (const config of instance.getConfigs()) {
+    console.log(`  - [${config.id}] ${config.username} @ ${config.host}:${config.port} (v${config.version}, ${config.auth})`);
+  }
+  const server = instance.app.listen(port, '0.0.0.0', () => {
+    console.log(`网页服务已成功绑定端口: ${port}`);
+  });
 
-// 优雅退出
-process.on('SIGINT', () => {
-    console.log('\n正在关闭所有机器人...');
-    bots.forEach(cleanUp);
-    process.exit(0);
-});
+  const shutdown = (signal) => {
+    console.log(`\n收到 ${signal}，正在关闭所有机器人...`);
+    instance.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
 
-process.on('SIGTERM', () => {
-    console.log('\n收到 SIGTERM，正在关闭所有机器人...');
-    bots.forEach(cleanUp);
-    process.exit(0);
-});
+module.exports = {
+  DEFAULT_BOTS,
+  MAX_BOTS,
+  createApp,
+  loadConfigs,
+  normalizeBot,
+  normalizeBotList,
+  saveConfigs,
+  seedConfigsFromEnv
+};

@@ -1,1 +1,1 @@
-{"dependencies":{"express":"*","minecraft-data":"*","mineflayer":"*"},"description":"Minecraft multi-account AFK bot (Express + mineflayer)","main":"index.js","name":"mc-afk-container","scripts":{"start":"node index.js"},"version":"1.0.0"}
+{"dependencies":{"express":"^4.19.2","minecraft-data":"^3.0.0","mineflayer":"^4.0.0"},"description":"Minecraft multi-account AFK bot (Express + mineflayer) with editable panel","engines":{"node":">=18"},"main":"index.js","name":"mc-afk-container","scripts":{"start":"node index.js","test":"node --test panel.test.js"},"version":"1.1.0"}

@@ -1,40 +1,76 @@
-# mc-afk-container（从聊天记录重建）
+# mc-afk-container
+
+Express + mineflayer 多账号 Minecraft AFK 机器人。面板可以查看状态，并新增、修改、删除账号；配置保存在本地 JSON 文件中，普通重启后继续使用。
 
 ## 文件清单
 
 | 文件 | 作用 | 用法 |
 |---|---|---|
-| `Dockerfile` | 容器定义（后补的辅助文件，原仓库里未必长这样）：node:20-slim，装依赖、拷 index.js、开 3000 端口、跑 `node index.js` | `docker build -t mc-afk . && docker run -p 3000:3000 mc-afk` |
-| `README.md` | 本文件：来源说明（从聊天记录重建）、内容、已知待修、运行方法 | 阅读 |
-| `index.js` | 主程序：Express + mineflayer 多账号 AFK 机器人（从聊天记录逐字恢复，已过 `node --check`）；2 个 bot，版本 1.21.11，18~22 秒做一次防挂机动作，`/` 看状态、`/health` 看数量 | `npm install` 后 `node index.js`；配置用环境变量 MC_BOTS（JSON）或文件里的 HARDCODED_BOTS |
-| `package.json` | Node 依赖与启动脚本：express、minecraft-data、mineflayer；`start` 跑 `node index.js` | `npm install` 装依赖；`npm start` 启动 |
+| `index.js` | 主程序：Express 面板与 API、本地配置持久化、mineflayer 多账号连接、自动重连和防挂机动作 | `npm start` 启动；面板在 `/`，状态接口在 `/api/status`，健康检查在 `/health` |
+| `package.json` | Node 依赖与脚本：Express、mineflayer、minecraft-data | `npm install` 安装依赖；`npm start` 启动；`npm test` 运行测试 |
+| `panel.test.js` | 面板 API 测试：账号校验、新增、改名、改连接字段、删除、本地文件持久化和空列表重启 | `npm test` |
+| `Dockerfile` | 容器定义：Node 20、安装生产依赖、复制 `index.js` 并启动 | `docker build -t mc-afk . && docker run -p 3000:3000 mc-afk` |
+| `.gitignore` | 忽略依赖、本地账号配置、微软授权缓存和日志，避免把运行数据提交到仓库 | Git 自动读取 |
+| `README.md` | 本文件：功能、文件清单、配置和运行说明 | 阅读 |
 
-GitHub 账号 paowuer87 被暂停，仓库 mc-afk-container 线上打不开，本机也没有副本。
-这里的 `index.js` 是从 2026-11-15 主聊天里你贴出的代码逐字恢复的，
-`package.json` 和 `Dockerfile` 是后补的辅助文件，原仓库里未必长这样。
+## 面板账号管理
 
-## 内容
+每个账号包含完整字段：
 
-- `index.js` — Express + mineflayer 多账号 AFK 机器人（逐字恢复，已过 `node --check`）
-  - 2 个 bot：falixaaa @ qawqaw.falixsrv.me:25618、falixbbb @ falixbbb.falixsrv.me:21813
-  - 版本 1.21.11，`auth: 'offline'`；旧版 minecraft-data 没有 1.21.11 时用 1.21.4 垫片
-  - 配置优先级：环境变量 `MC_BOTS`（JSON）> 旧版单账号变量 > `HARDCODED_BOTS`
-  - 网页状态：`/` 看各 bot 在线状态，`/health` 看数量；18~22 秒做一次防挂机动作
-- `package.json`、`Dockerfile` — 后补的，不保证和原仓库一致，版本请按实际环境钉死
+```js
+{
+  id: 'falixaaa',
+  host: 'qawqaw.falixsrv.me',
+  port: 25618,
+  username: 'falixaaa',
+  version: '1.21.11',
+  auth: 'offline'
+}
+```
 
-## 已知待修（恢复时没改，保持原样）
+- `id`：唯一标识，只能包含字母、数字、下划线和连字符。
+- `host`：服务器域名或 IP，不要带协议、路径或端口。
+- `port`：1–65535。
+- `username`：`offline` 时填游戏名；`microsoft` 时填微软账号邮箱。
+- `version`：例如 `1.21.11`、`1.20.4`，也可以填 `auto` 自动检测。实际支持范围取决于 mineflayer / minecraft-data。
+- `auth`：`offline` 或 `microsoft`。微软账号首次连接时，面板卡片会显示设备授权地址和代码；授权缓存保存在本地数据目录的 `auth/` 下。
 
-- minehut 那个 bot：对外端口应改成 **25565**（25575 只是 Paper 本机监听端口，
-  TCPShield 对外只开 25565），且 Minehut 强制正版验证，`auth: 'offline'` 进不去，
-  要改 `auth: 'microsoft'` 并用买过 Minecraft Java 版的微软账号登一次。
-  买正版小号 / 订 PC Game Pass 二选一，未定；不要用共享号。
-- 新版 minecraft-data 已原生支持 1.21.11，装新版的话垫片可以删掉。
+面板支持新增、修改、删除和手动重连。新增后立即连接；修改连接字段后立即断开旧连接并按新配置重连；只修改 `id` 时不会无故断开。删除后立即停止对应 bot。账号上限默认为 5，可用 `MAX_BOTS` 调整，最大 20。
+
+> 测试阶段面板未加管理密码。知道面板地址的人都可以新增、修改和删除账号，正式长期使用前应增加鉴权。
+
+## 配置持久化
+
+启动时配置优先级：
+
+1. 本地数据目录中的 `bots.json`
+2. 环境变量 `MC_BOTS`（JSON 数组）
+3. 旧版单账号环境变量 `MC_HOST` / `MC_PORT` / `MC_USER` / `MC_VERSION` / `MC_AUTH`
+4. 代码中的默认两个 Falix 账号
+
+本地文件不存在时，程序会用后面的配置生成 `bots.json`。文件存在但内容为 `[]` 时，表示明确没有账号，不会恢复默认账号。每次保存都会先备份为 `bots.json.bak`，再通过临时文件原子替换。
+
+数据目录选择顺序：
+
+1. `MC_DATA_DIR` 环境变量
+2. 应用目录下的 `data/`
+3. 系统临时目录下的 `mc-afk-data/`
+
+Hostless 等平台的应用目录可能只读，此时自动使用临时目录。普通重启是否保留取决于平台是否保留同一容器文件系统；重新部署或重建容器后，本地配置和微软授权缓存可能丢失。
 
 ## 运行
 
 ```bash
 npm install
-node index.js
+npm start
 ```
 
-或用 Docker：`docker build -t mc-afk . && docker run -p 3000:3000 mc-afk`。
+默认监听 `PORT` 环境变量，未设置时使用 3000，并绑定 `0.0.0.0`。
+
+## 测试
+
+```bash
+npm test
+```
+
+测试使用假 bot，不连接真实 Minecraft 服务器。
