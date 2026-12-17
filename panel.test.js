@@ -62,7 +62,8 @@ test('normalizeBot validates the complete account object', () => {
       version: '1.21.11',
       auth: 'offline',
       ServerId: '',
-      ApiKey: ''
+      ApiKey: '',
+      AutoWake: false
     }
   );
   assert.equal(normalizeBot({
@@ -306,6 +307,73 @@ test('ServerId and ApiKey refresh host/port before connecting and stay masked', 
     });
     assert.equal(result.status, 200);
     assert.equal(result.json.bot.ApiKeyConfigured, false);
+  } finally {
+    instance.close();
+    await new Promise((resolve) => running.server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+
+test('AutoWake checkbox config wakes MineStrator with hardcoded API and skips Falix', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-afk-minestrator-test-'));
+  const calls = [];
+  const wakeCalls = [];
+  const falixCalls = [];
+  const instance = createApp({
+    dataDir,
+    seedConfigs: [{
+      id: 'minestrator',
+      host: '91.197.6.19',
+      port: 26895,
+      username: 'minestrator',
+      version: '1.21.11',
+      auth: 'offline',
+      ServerId: '526373',
+      ApiKey: 'mine-secret',
+      AutoWake: true
+    }],
+    botFactory: fakeBotFactory(calls),
+    falixFetch: async (...args) => {
+      falixCalls.push(args);
+      throw new Error('Falix API should not be called for MineStrator');
+    },
+    minestratorFetch: async (url, options) => {
+      wakeCalls.push({ url, options });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ api: { code: 200, data: { scheduled: true } } })
+      };
+    },
+    wakeWaitMs: 0,
+    wakeCooldownMs: 0,
+    autoStart: false,
+    reconnectDelayMs: 10,
+    socketReconnectDelayMs: 10
+  });
+  const running = await listen(instance.app);
+  try {
+    let result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.equal(result.json.bots[0].AutoWake, true);
+    assert.equal(result.json.bots[0].ApiKeyConfigured, true);
+    assert.equal('ApiKey' in result.json.bots[0], false);
+
+    result = await request(running.baseUrl, 'POST', '/api/bots/minestrator/reconnect', {});
+    assert.equal(result.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(falixCalls.length, 0);
+    assert.equal(wakeCalls.length, 1);
+    assert.equal(wakeCalls[0].url, 'https://mine.sttr.io/server/526373/poweraction');
+    assert.equal(wakeCalls[0].options.method, 'PUT');
+    assert.equal(
+      wakeCalls[0].options.headers.Authorization,
+      `Bearer ${Buffer.from('mine-secret', 'utf8').toString('base64')}`
+    );
+    assert.deepEqual(JSON.parse(wakeCalls[0].options.body), { poweraction: 'start' });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.host, '91.197.6.19');
+    assert.equal(calls[0].options.port, 26895);
   } finally {
     instance.close();
     await new Promise((resolve) => running.server.close(resolve));

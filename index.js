@@ -39,23 +39,36 @@ function resolveBotVersion(version, nativeSupported = native12111Supported) {
 const DEFAULT_BOTS = [
   {
     id: 'falixaaa',
-    host: 'qawqaw.falixsrv.me',
-    port: 25618,
+    host: 'eu9-free.falixserver.net',
+    port: 20047,
     username: 'falixaaa',
     version: '1.21.11',
     auth: 'offline',
     ServerId: '3564044',
-    ApiKey: ''
+    ApiKey: '',
+    AutoWake: false
   },
   {
     id: 'falixbbb',
-    host: 'falixbbb.falixsrv.me',
+    host: 'eu1-free.falixserver.net',
     port: 21813,
     username: 'falixbbb',
     version: '1.21.11',
     auth: 'offline',
     ServerId: '3564571',
-    ApiKey: ''
+    ApiKey: '',
+    AutoWake: false
+  },
+  {
+    id: 'minestrator',
+    host: '91.197.6.19',
+    port: 26895,
+    username: 'minestrator',
+    version: '1.21.11',
+    auth: 'offline',
+    ServerId: '526373',
+    ApiKey: '',
+    AutoWake: true
   }
 ];
 
@@ -82,7 +95,9 @@ function normalizeBot(input) {
     version: String(input.version == null || input.version === '' ? '1.21.11' : input.version).trim(),
     auth: String(input.auth == null || input.auth === '' ? 'offline' : input.auth).trim().toLowerCase(),
     ServerId: String(input.ServerId == null ? '' : input.ServerId).trim(),
-    ApiKey: String(input.ApiKey == null ? '' : input.ApiKey).trim()
+    ApiKey: String(input.ApiKey == null ? '' : input.ApiKey).trim(),
+    AutoWake: input.AutoWake === true || input.AutoWake === 1 || input.AutoWake === '1' ||
+      String(input.AutoWake || '').trim().toLowerCase() === 'true'
   };
 
   if (!config.port && config.ServerId && config.ApiKey) {
@@ -183,7 +198,8 @@ function seedConfigsFromEnv(env = process.env) {
         version: env.MC_VERSION || '1.21.11',
         auth: env.MC_AUTH || 'offline',
         ServerId: env.MC_SERVER_ID || '',
-        ApiKey: env.MC_API_KEY || ''
+        ApiKey: env.MC_API_KEY || '',
+        AutoWake: env.MC_AUTO_WAKE || false
       }
     ]);
   }
@@ -356,7 +372,8 @@ function configForm(b,prefix){
     + field('version 版本','version',b.version,'text',false,'list="versions" autocomplete="off"')
     + authField(b.auth)
     + field('ServerId 服务器 ID（可空）','ServerId',b.ServerId || '','text',false,'autocomplete="off" placeholder="例如 3564044"')
-    + field('ApiKey API 令牌（可空）','ApiKey','','password',false,'autocomplete="new-password" placeholder="' + esc(apiKeyPlaceholder) + '"');
+    + field('ApiKey API 令牌（可空）','ApiKey','','password',false,'autocomplete="new-password" placeholder="' + esc(apiKeyPlaceholder) + '"')
+    + '<div class="field"><label>关机自动启动</label><input data-field="AutoWake" type="checkbox"' + (b.AutoWake ? ' checked' : '') + ' style="width:auto;justify-self:start"></div>';
   if(prefix==='edit' && b.ApiKeyConfigured){
     html += '<div class="field"><label>清除 ApiKey</label><input data-clear-apikey type="checkbox" style="width:auto;justify-self:start"></div>';
   }
@@ -370,6 +387,7 @@ function botCard(b){
     + '<span>登录 <b data-role="auth">' + esc(b.auth) + '</b></span>'
     + '<span>ServerId <b data-role="serverId">' + esc(b.ServerId || '—') + '</b></span>'
     + '<span>ApiKey <b data-role="apiKeyConfigured">' + (b.ApiKeyConfigured ? '已配置' : '未配置') + '</b></span>'
+    + '<span>关机自动启动 <b data-role="autoWake">' + (b.AutoWake ? '开' : '关') + '</b></span>'
     + '<span>重连 <b data-role="reconnects">' + esc(b.reconnects) + ' 次</b></span>'
     + '<span>上次在线 <b data-role="lastOnline">' + fmtTime(b.lastOnline) + '</b></span></div>';
   html += '<p class="note auth" data-role="authMessage"' + (b.authMessage ? '' : ' style="display:none"') + '>' + esc(b.authMessage || '') + '</p>';
@@ -389,7 +407,7 @@ function render(j){
     + '<div style="display:flex;gap:10px;align-items:center"><span class="pill"><span class="dot ' + (online===bots.length && bots.length ? 'on' : 'off') + '"></span>' + online + ' / ' + bots.length + ' 在线</span>'
     + '<button class="ghost" data-action="refresh">刷新</button></div></header>';
   html += '<section class="card add-card"><h2>新增账号</h2><p class="sub">auth 为 microsoft 时，username 填微软账号邮箱；首次连接会在对应卡片显示设备授权提示。</p>'
-    + configForm({id:'',host:'',port:25565,username:'',version:'1.21.11',auth:'offline',ServerId:'',ApiKeyConfigured:false},'add')
+    + configForm({id:'',host:'',port:25565,username:'',version:'1.21.11',auth:'offline',ServerId:'',ApiKeyConfigured:false,AutoWake:false},'add')
     + '<div class="actions"><button data-action="add">新增并连接</button></div></section>';
   if(bots.length){
     html += '<div class="grid">' + bots.map(botCard).join('') + '</div>';
@@ -413,6 +431,7 @@ function updateStatus(j){
     card.querySelector('[data-role="auth"]').textContent=b.auth;
     card.querySelector('[data-role="serverId"]').textContent=b.ServerId || '—';
     card.querySelector('[data-role="apiKeyConfigured"]').textContent=b.ApiKeyConfigured ? '已配置' : '未配置';
+    card.querySelector('[data-role="autoWake"]').textContent=b.AutoWake ? '开' : '关';
     card.querySelector('[data-role="reconnects"]').textContent=b.reconnects + ' 次';
     card.querySelector('[data-role="lastOnline"]').textContent=fmtTime(b.lastOnline);
     var authMessage=card.querySelector('[data-role="authMessage"]');
@@ -434,7 +453,7 @@ async function load(force){
 function collect(container){
   var result={};
   container.querySelectorAll('[data-field]').forEach(function(input){
-    result[input.getAttribute('data-field')]=input.value.trim();
+    result[input.getAttribute('data-field')]=input.type==='checkbox' ? input.checked : input.value.trim();
   });
   result.port=Number(result.port);
   var clearApiKey=container.querySelector('[data-clear-apikey]');
@@ -491,6 +510,10 @@ function createApp(options = {}) {
   const socketReconnectDelayMs = options.socketReconnectDelayMs || 25000;
   const falixFetch = options.falixFetch || globalThis.fetch;
   const falixApiBase = options.falixApiBase || 'https://client.falixnodes.net/api/v2';
+  const minestratorFetch = options.minestratorFetch || falixFetch;
+  const minestratorApiBase = options.minestratorApiBase || 'https://mine.sttr.io';
+  const wakeCooldownMs = options.wakeCooldownMs == null ? 5 * 60 * 1000 : options.wakeCooldownMs;
+  const wakeWaitMs = options.wakeWaitMs == null ? 5000 : options.wakeWaitMs;
   const loaded = loadConfigs(configFile, options.seedConfigs);
   let configs = loaded.configs;
   const runtimes = new Map();
@@ -509,6 +532,7 @@ function createApp(options = {}) {
       stopped: false,
       generation: 0,
       lastOnline: null,
+      lastWakeAt: 0,
       lastEvent: '',
       authMessage: '',
       reconnects: 0
@@ -626,6 +650,58 @@ function createApp(options = {}) {
     }, 18000 + Math.floor(Math.random() * 4000));
   }
 
+  function isMineStratorBot(config) {
+    // Hardcoded for now: the third bot is the MineStrator free server.
+    return config.id === 'minestrator' || config.ServerId === '526373';
+  }
+
+  async function wakeMineStrator(runtime, generation) {
+    const config = runtime.config;
+    if (!config.AutoWake || !config.ServerId || !config.ApiKey) return false;
+    if (typeof minestratorFetch !== 'function') {
+      throw new Error('当前 Node 环境不支持 fetch');
+    }
+
+    const now = Date.now();
+    if (runtime.lastWakeAt && now - runtime.lastWakeAt < wakeCooldownMs) {
+      return false;
+    }
+    runtime.lastWakeAt = now;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await minestratorFetch(
+        `${minestratorApiBase}/server/${encodeURIComponent(config.ServerId)}/poweraction`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${Buffer.from(config.ApiKey, 'utf8').toString('base64')}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ poweraction: 'start' }),
+          signal: controller.signal
+        }
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const api = payload && payload.api ? payload.api : {};
+        const message = api.message || api.description || payload.message || `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+      if (runtime.generation !== generation || runtime.stopped) return false;
+      runtime.lastEvent = '已发送关机自动启动请求，等待服务器启动';
+      console.log(`[${config.id}] [MineStrator API] 已发送 start 开机请求`);
+      if (wakeWaitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, wakeWaitMs));
+      }
+      return true;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   async function refreshFalixAllocation(runtime, generation) {
     const config = runtime.config;
     if (!config.ServerId || !config.ApiKey) return;
@@ -690,11 +766,20 @@ function createApp(options = {}) {
     const generation = ++runtime.generation;
 
     try {
-      await refreshFalixAllocation(runtime, generation);
+      if (isMineStratorBot(runtime.config)) {
+        await wakeMineStrator(runtime, generation);
+      } else {
+        await refreshFalixAllocation(runtime, generation);
+      }
     } catch (err) {
       if (runtime.generation !== generation || runtime.stopped) return;
-      runtime.lastEvent = `Falix API 读取端口失败，使用现有 host/port：${err.message || err}`;
-      console.error(`[${runtime.config.id}] [Falix API] 读取端口失败:`, err.message || err);
+      if (isMineStratorBot(runtime.config)) {
+        runtime.lastEvent = `MineStrator 自动启动失败，继续尝试连接：${err.message || err}`;
+        console.error(`[${runtime.config.id}] [MineStrator API] 自动启动失败:`, err.message || err);
+      } else {
+        runtime.lastEvent = `Falix API 读取端口失败，使用现有 host/port：${err.message || err}`;
+        console.error(`[${runtime.config.id}] [Falix API] 读取端口失败:`, err.message || err);
+      }
     }
 
     if (closed || runtime.stopped || runtime.generation !== generation || !runtimes.has(runtime.config.id)) return;
@@ -872,6 +957,7 @@ function createApp(options = {}) {
         configs = nextConfigs;
 
         const connectionChanged = connectionKey(runtime.config) !== connectionKey(config);
+        const autoWakeEnabled = !runtime.config.AutoWake && config.AutoWake;
         if (config.id !== originalId) {
           runtimes.delete(originalId);
           runtimes.set(config.id, runtime);
@@ -881,6 +967,11 @@ function createApp(options = {}) {
           stopRuntime(runtime, '配置已更新，正在按新配置重连');
           runtime.stopped = false;
           runtime.reconnects = 0;
+          startRuntime(runtime);
+        } else if (autoWakeEnabled && !(runtime.bot && runtime.bot.entity)) {
+          stopRuntime(runtime, '关机自动启动已开启，正在尝试启动服务器');
+          runtime.stopped = false;
+          runtime.lastWakeAt = 0;
           startRuntime(runtime);
         }
         return statusOf(runtime);
