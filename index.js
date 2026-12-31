@@ -508,6 +508,7 @@ function createApp(options = {}) {
   const botFactory = options.botFactory || ((botOptions) => mineflayer.createBot(botOptions));
   const reconnectDelayMs = options.reconnectDelayMs || 15000;
   const socketReconnectDelayMs = options.socketReconnectDelayMs || 25000;
+  const connectTimeoutMs = options.connectTimeoutMs == null ? 60000 : options.connectTimeoutMs;
   const falixFetch = options.falixFetch || globalThis.fetch;
   const falixApiBase = options.falixApiBase || 'https://client.falixnodes.net/api/v2';
   const minestratorFetch = options.minestratorFetch || falixFetch;
@@ -528,6 +529,7 @@ function createApp(options = {}) {
       bot: null,
       afkTimer: null,
       reconnectTimer: null,
+      connectTimer: null,
       reconnecting: false,
       stopped: false,
       generation: 0,
@@ -565,6 +567,10 @@ function createApp(options = {}) {
     if (runtime.reconnectTimer) {
       clearTimeout(runtime.reconnectTimer);
       runtime.reconnectTimer = null;
+    }
+    if (runtime.connectTimer) {
+      clearTimeout(runtime.connectTimer);
+      runtime.connectTimer = null;
     }
   }
 
@@ -826,6 +832,24 @@ function createApp(options = {}) {
 
     runtime.bot = bot;
 
+    if (connectTimeoutMs > 0) {
+      runtime.connectTimer = setTimeout(() => {
+        runtime.connectTimer = null;
+        if (runtime.generation !== generation || runtime.stopped || runtime.bot !== bot) return;
+        if (bot.entity) return;
+        console.warn(`[${config.id}] [⚠️ 连接超时] ${Math.round(connectTimeoutMs / 1000)} 秒未进入服务器，强制断开重连`);
+        runtime.lastEvent = `连接超时：${Math.round(connectTimeoutMs / 1000)} 秒未进入服务器，自动重连`;
+        runtime.bot = null;
+        try {
+          if (typeof bot.quit === 'function') bot.quit();
+          else if (typeof bot.end === 'function') bot.end();
+        } catch (err) {
+          // The connection may already be closed.
+        }
+        scheduleReconnect(runtime, generation, reconnectDelayMs);
+      }, connectTimeoutMs);
+    }
+
     bot.on('login', () => {
       if (runtime.generation !== generation || runtime.stopped) return;
       runtime.lastEvent = '已登录，等待进入世界';
@@ -834,6 +858,10 @@ function createApp(options = {}) {
 
     bot.on('spawn', () => {
       if (runtime.generation !== generation || runtime.stopped) return;
+      if (runtime.connectTimer) {
+        clearTimeout(runtime.connectTimer);
+        runtime.connectTimer = null;
+      }
       console.log(`[${config.id}] [✔ 成功] ${bot.username || config.username} 已进入服务器。强化防挂机已启动。`);
       runtime.reconnecting = false;
       runtime.lastOnline = Date.now();
@@ -844,6 +872,11 @@ function createApp(options = {}) {
 
     bot.on('end', (reason) => {
       if (runtime.generation !== generation || runtime.stopped) return;
+      if (runtime.bot !== bot) return;
+      if (runtime.connectTimer) {
+        clearTimeout(runtime.connectTimer);
+        runtime.connectTimer = null;
+      }
       console.log(`[${config.id}] [❌ 掉线] 原因: ${reason}`);
       runtime.lastEvent = `掉线：${String(reason)}`;
       if (runtime.afkTimer) {

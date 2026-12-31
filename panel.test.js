@@ -380,3 +380,41 @@ test('AutoWake checkbox config wakes MineStrator with hardcoded API and skips Fa
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('connect watchdog force-reconnects a bot that never spawns', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-afk-watchdog-'));
+  const calls = [];
+  const instance = createApp({
+    dataDir,
+    seedConfigs: [
+      {
+        id: 'falixaaa',
+        host: 'example.com',
+        port: 25565,
+        username: 'falixaaa',
+        version: '1.21.11',
+        auth: 'offline',
+        ServerId: '',
+        ApiKey: '',
+        AutoWake: false
+      }
+    ],
+    botFactory: fakeBotFactory(calls),
+    reconnectDelayMs: 10,
+    socketReconnectDelayMs: 10,
+    connectTimeoutMs: 30,
+    startDelayMs: 0
+  });
+  const running = await listen(instance.app);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.ok(calls.length >= 2, `expected watchdog to reconnect, got ${calls.length} attempts`);
+    assert.ok(calls[0].bot.quitCalls >= 1);
+    const result = await request(running.baseUrl, 'GET', '/api/status');
+    assert.ok(result.json.bots[0].reconnects >= 1);
+  } finally {
+    instance.close();
+    await new Promise((resolve) => running.server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
